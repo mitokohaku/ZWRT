@@ -261,6 +261,20 @@ static bool parse_u32(const char *v, uint32_t *out)
 	return true;
 }
 
+/* Type 3 preamble of the native receiver in bytes; 0: auto (stock) */
+static uint8_t parse_t3(const char *name, const char *v)
+{
+	uint32_t n;
+
+	if (!v || !v[0] || strcmp(v, "auto") == 0)
+		return 0;
+	if (parse_u32(v, &n) && n >= FTTR_T3_MIN && n <= FTTR_T3_MAX)
+		return (uint8_t)n;
+	fprintf(stderr, "zte-fttrd: uci %s '%s' ignored (auto, or %u..%u)\n",
+		name, v, FTTR_T3_MIN, FTTR_T3_MAX);
+	return 0;
+}
+
 static void load_uci_config(struct fttr_ctx *ctx)
 {
 	struct uci_context *u = uci_alloc_context();
@@ -278,6 +292,8 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->cfg.drift_limit = FTTR_DRIFT_LIMIT;
 	ctx->cfg.drift_interval_ms = FTTR_DRIFT_INTERVAL_MS;
 	ctx->cfg.urx_profile = FTTR_URX_AUTO;
+	ctx->cfg.t3_preranged = 0;
+	ctx->cfg.t3_ranged = 0;
 	/* static DBA by default until live-verified; 0 = stock value (zte_fttr.config, rpcd and LuCI agree) */
 	ctx->cfg.dba_mode = FTTR_DBA_STATIC;
 	ctx->cfg.guaranteed_mbps = 0;
@@ -336,6 +352,10 @@ static void load_uci_config(struct fttr_ctx *ctx)
 					ctx->cfg.urx_profile = strcmp(v, "stock") == 0 ? FTTR_URX_STOCK :
 							       strcmp(v, "legacy") == 0 ? FTTR_URX_LEGACY :
 							       FTTR_URX_AUTO;
+				ctx->cfg.t3_preranged =
+					parse_t3("t3_preranged", uci_lookup_option_string(u, s, "t3_preranged"));
+				ctx->cfg.t3_ranged =
+					parse_t3("t3_ranged", uci_lookup_option_string(u, s, "t3_ranged"));
 				if ((v = uci_lookup_option_string(u, s, "dba_mode")))
 					ctx->cfg.dba_mode = strcmp(v, "hw") == 0 ? FTTR_DBA_HW :
 							    strcmp(v, "auto") == 0 ? FTTR_DBA_AUTO :
@@ -584,6 +604,7 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	uint32_t online_cnt = 0;
 	int64_t mono_now = fttr_mono_sec();
 	bool up_hw = fttr_up_hw_active();
+	double rx_coef[4];
 
 	(void)obj;
 	(void)method;
@@ -602,6 +623,11 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_string(&b, "urx_profile", !g_ctx.hw_ready ? "none" :
 			   !g_ctx.urx_2x ? "native" :
 			   g_ctx.urx_prof == FTTR_URX_STOCK ? "stock" : "legacy");
+	if (g_ctx.hw_ready) {
+		blobmsg_add_u32(&b, "t3_preranged", zx201_olt_t3(&g_ctx, false));
+		blobmsg_add_u32(&b, "t3_ranged", zx201_olt_t3(&g_ctx, true));
+	}
+	blobmsg_add_u8(&b, "t3_fallback", g_ctx.t3_fallback);
 	fttr_status_dba(&b);
 	blobmsg_add_u8(&b, "laser_on", g_ctx.laser_on);
 	blobmsg_add_string(&b, "laser_guard", zx201_laser_lease_name(&g_ctx));
@@ -625,6 +651,17 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_double(&b, "olt_bias_ma", g_ctx.bosa.bias_ma);
 	blobmsg_add_double(&b, "olt_temp_c", g_ctx.bosa.temp_c);
 	blobmsg_add_double(&b, "olt_vcc_v", g_ctx.bosa.vcc_v);
+	if (ux3326_rx_coef(&g_ctx.bosa, rx_coef)) {
+		void *c = blobmsg_open_array(&b, "olt_rx_coef");
+
+		for (int i = 0; i < 4; i++)
+			blobmsg_add_double(&b, NULL, rx_coef[i]);
+		blobmsg_close_array(&b, c);
+	}
+	blobmsg_add_string(&b, "rogue_test",
+			   g_ctx.sd_verdict == FTTR_SD_CLEAN ? "clean" :
+			   g_ctx.sd_verdict == FTTR_SD_SUSPECT ? "suspect" :
+			   g_ctx.sd_verdict == FTTR_SD_UNAVAILABLE ? "no_result" : "not_run");
 	blobmsg_add_u8(&b, "rogue_alarm", g_ctx.rogue_alarm);
 	blobmsg_add_u32(&b, "rogue_slot", (uint32_t)g_ctx.rogue_slot);
 	/* LOID settings in effect; never the LOID or the password themselves */
@@ -670,6 +707,10 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_add_u32(&b, "drift_avg_pos", o->drift_avg_pos);
 		blobmsg_add_u32(&b, "drift_avg_neg", o->drift_avg_neg);
 		blobmsg_add_u8(&b, "dowi", o->drift_dowi);
+		blobmsg_add_u32(&b, "t3_ranged", o->t3_ranged);
+		blobmsg_add_u8(&b, "dying_gasp", o->dying_gasp);
+		blobmsg_add_u32(&b, "omci_notifications", o->omci_alarms);
+		blobmsg_add_u32(&b, "olt_rx_raw", o->olt_rx_raw);
 		blobmsg_add_double(&b, "olt_rx_dbm", o->olt_rx_dbm);
 		blobmsg_add_double(&b, "onu_rx_dbm", o->onu_rx_dbm);
 		blobmsg_add_double(&b, "onu_tx_dbm", o->onu_tx_dbm);
@@ -822,6 +863,9 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 		uloop_timeout_set(&g_poll_timer, 1000);
 	} else if (strcmp(cmd, "reboot_onu") == 0 && onu_id >= 0) {
 		rc = zx201_olt_reboot_onu(&g_ctx, (uint8_t)onu_id);
+	} else if (strcmp(cmd, "rogue_test") == 0) {
+		/* Signal detect in an idle slot; the result is in status */
+		rc = zx201_olt_rogue_test(&g_ctx);
 	} else if (strcmp(cmd, "isolate_onu") == 0 && onu_id >= 0) {
 		rc = zx201_olt_isolate_onu(&g_ctx, (uint8_t)onu_id, true);
 	} else if (strcmp(cmd, "unisolate_onu") == 0 && onu_id >= 0) {

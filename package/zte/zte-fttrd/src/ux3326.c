@@ -1013,9 +1013,31 @@ void ux3326_poll_ddm_and_lut(struct fttr_ctx *ctx)
 	}
 }
 
+/* RX monitor coefficients of the calibration file: three slopes, one offset */
+bool ux3326_rx_coef(const struct ux3326_ctx *b, double c[4])
+{
+	if (b->chip != FTTR_BOB_UX3326 || !b->cal_loaded)
+		return false;
+	for (unsigned int i = 0; i < 4U; i++) {
+		c[i] = ux3326_read_le_double(&b->cal_buf[0x518U + i * 8U]);
+		/* The factory default file has 0xff here: NaN, not valid JSON */
+		if (!__builtin_isfinite(c[i]))
+			return false;
+	}
+	return true;
+}
+
 double ux3326_sample_burst_rssi_dbm(struct fttr_ctx *ctx)
 {
-	(void)ctx;
+	struct ux3326_ctx *b = &ctx->bosa;
+
+	/* The word after the four DDM words. The calibration file has four
+	 * coefficients for it (ux3326_rx_coef), but the driver only hands them
+	 * out and the formula is not known: raw value only, no level.
+	 */
+	b->rx_raw = 0;
+	if (b->chip == FTTR_BOB_UX3326 && b->i2c_fd >= 0)
+		(void)ux3326_read_be16(b->i2c_fd, 0x36U, &b->rx_raw);
 	return -40.0;
 }
 

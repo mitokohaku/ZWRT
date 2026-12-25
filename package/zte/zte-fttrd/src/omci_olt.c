@@ -123,6 +123,9 @@ static int omci_send_pdu(struct fttr_ctx *ctx, uint16_t gem, uint8_t msg_type,
 #define OMCI_ACT_MIB_UPLOAD	0x4dU
 #define OMCI_ACT_MIB_UPLOAD_NEXT 0x4eU
 #define OMCI_ACT_MIB_RESET	0x4fU
+#define OMCI_ACT_REBOOT		0x59U
+#define OMCI_MSG_ALARM		0x10U	/* notifications: neither AR nor AK */
+#define OMCI_MSG_AVC		0x11U
 #define OMCI_TIMEOUT_MS		1000
 #define OMCI_TIMEOUT_SLOW_MS	3000	/* MIB reset, and the upload snapshot */
 #define OMCI_RESENDS		3U
@@ -488,6 +491,14 @@ static void omci_prov_enter(struct fttr_ctx *ctx, struct fttr_onu *onu, uint8_t 
 	onu->prov_phase = phase;
 	onu->prov_step = 0U;
 	omci_prov_send(ctx, onu, false);
+}
+
+/* G.988 9.1.1 ONU-G reboot, unconditional */
+int omci_olt_reboot(struct fttr_ctx *ctx, struct fttr_onu *onu)
+{
+	fprintf(stderr, "zte-fttrd: onu=%u SN=%s told to reboot over OMCI\n",
+		onu->onu_id, onu->sn);
+	return omci_send_pdu(ctx, onu->omci_gem, OMCI_ACT_REBOOT, 256U, 0U, NULL);
 }
 
 int omci_olt_provision_onu(struct fttr_ctx *ctx, struct fttr_onu *onu)
@@ -1098,6 +1109,23 @@ static void omci_audit(struct fttr_ctx *ctx, struct fttr_onu *onu, uint8_t sync)
 	(void)omci_olt_provision_onu(ctx, onu);
 }
 
+/* Alarm: a bitmap of all alarms of the ME. AVC: attribute mask, new values. */
+static void omci_notification(struct fttr_onu *o, const struct zx201_omci_frame *f)
+{
+	const bool alarm = f->msg_type == OMCI_MSG_ALARM;
+	const uint16_t me = ntohs(f->me_class_be);
+
+	o->omci_alarms++;
+	if (o->omci_alarms <= 32U || !(o->omci_alarms & 0x3fU))
+		fprintf(stderr, "zte-fttrd: onu=%u SN=%s OMCI %s ME %u inst 0x%x: %02x %02x %02x %02x %02x %02x\n",
+			o->onu_id, o->sn, alarm ? "alarm" : "AVC", me,
+			ntohs(f->me_inst_be), f->content[0], f->content[1], f->content[2],
+			f->content[3], f->content[4], f->content[5]);
+	/* ONU-G alarm 7 */
+	if (alarm && me == 256U && (f->content[0] & 0x01U))
+		fttr_onu_dying_gasp(o, "OMCI");
+}
+
 void omci_olt_handle_rx(struct fttr_ctx *ctx)
 {
 	struct zx201_omci_frame f;
@@ -1119,8 +1147,11 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx)
 		 * AR or a clear AK would be our own request, not a response.
 		 */
 		if (ntohs(f.tpid_be) != 0x0701U || f.dev_id != 0x0aU ||
-		    ntohl(f.trailer_len_be) != 0x00000028U ||
-		    (f.msg_type & 0x60U) != 0x20U)
+		    ntohl(f.trailer_len_be) != 0x00000028U)
+			continue;
+		const bool notify = f.msg_type == OMCI_MSG_ALARM || f.msg_type == OMCI_MSG_AVC;
+
+		if (!notify && (f.msg_type & 0x60U) != 0x20U)
 			continue;
 
 		uint16_t gem = ntohs(f.gem_be);
@@ -1129,7 +1160,12 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx)
 
 		struct fttr_onu *o = &ctx->onus[gem];
 		o->last_seen_mono = mono_now;
+		o->omci_heard = true;
 		ctx->idle_ticks = 0;
+		if (notify) {
+			omci_notification(o, &f);
+			continue;
+		}
 		uint16_t me_class = ntohs(f.me_class_be);
 		uint8_t action = f.msg_type & 0x1fU;
 

@@ -32,6 +32,8 @@ static ssize_t sim_recv(int fd, void *buf, size_t n, int flags);
 #define clock_gettime sim_clock
 #define send sim_send
 #define recv sim_recv
+#define ZX201_DBA_SAVE "/tmp/test_rereg.dba.orig"
+#define ZX201_DBA_GUARD "/tmp/test_rereg.dba.arming"
 #include "../src/zx201_olt.c"
 #include "../src/omci_olt.c"
 
@@ -44,6 +46,9 @@ static struct slave {
 	bool quiet;		/* bad, but without BIP errors */
 	bool noisy;		/* BIP errors, but every answer gets through */
 	uint16_t mute_me;	/* never answers requests for this ME */
+	uint8_t t3;		/* ranged type 3 preamble it was told */
+	uint8_t need_t3;	/* with a shorter one its answers are lost */
+	bool need_seen;		/* although its bursts are still counted */
 	uint8_t sync;		/* MIB data sync it reports */
 	unsigned int regs;
 	int64_t said_us;	/* last PLOAMu */
@@ -51,7 +56,7 @@ static struct slave {
 
 static struct fttr_ctx ctx;
 static int64_t now_us;
-static uint32_t regs[0x50000];
+static uint32_t regs[0x100000];
 /* Counter tables: 24 words per slave upstream, 2 downstream; clear on read */
 static bool counters;
 static unsigned int cnt_reads, cnt_stuck;
@@ -59,6 +64,13 @@ static uint32_t cnt_up[FTTR_MAX_ONUS * 24], cnt_down[FTTR_MAX_ONUS * 2];
 static uint32_t frames_us, sop, bip, rnd, laser_restarts;
 static struct zx201_omci_frame rxq[64];
 static unsigned int rxn;
+static unsigned int reboots;	/* OMCI reboot requests */
+static bool sd_idle_light;	/* signal detect also in the slots of nobody */
+
+static bool is_short(const struct slave *s)
+{
+	return s->st == 5U && s->t3 < s->need_t3;
+}
 
 static bool is_bad(const struct slave *s)
 {
@@ -81,7 +93,7 @@ static int sim_usleep(unsigned int us)
 	for (; frames_us >= 125U; frames_us -= 125U) {
 		regs[ZX201_REG_DTX_SUPERCNT]++;
 		for (int i = 0; i < 2; i++) {
-			if (sl[i].st != 5U)
+			if (sl[i].st != 5U || (is_short(&sl[i]) && !sl[i].need_seen))
 				continue;
 			sop++;
 			if (((is_bad(&sl[i]) && !sl[i].quiet) || sl[i].noisy) &&
@@ -110,6 +122,9 @@ static void ploamd(void)
 		} else if ((d0 >> 16 & 0xffU) == 0x05U && s->st > 3U && d0 >> 24 == s->id) {
 			s->st = 3;
 			s->said_us = now_us + 3000000;
+		} else if ((d0 >> 16 & 0xffU) == 0x14U &&
+			   (d0 >> 24 == 0xffU || d0 >> 24 == s->id)) {
+			s->t3 = (uint8_t)d0;
 		}
 	}
 }
@@ -173,6 +188,11 @@ static int sim_ioctl(int fd, unsigned long cmd, ...)
 			ploamd();
 		else
 			regs[reg] = val;
+		if (reg == ZX201_REG_URX_SD_TEST && (val & (1U << 24))) {
+			regs[ZX201_REG_URX_SD_STATUS] =
+				(val >> 12 & 0x7ffU) != 0xfdU || sd_idle_light;
+			regs[reg] &= ~(1U << 24);
+		}
 		if (counters && reg == ZX201_REG_URX_IND_CMD && val >> 20 == 0x100U)
 			count_read(&cnt_up[val & 0xfffffU], ZX201_REG_URX_IND_DATA0);
 		else if (counters && reg == ZX201_REG_DTX_IND_CMD && val >> 20 == 0x103U)
@@ -193,7 +213,7 @@ static int sim_ioctl(int fd, unsigned long cmd, ...)
 		val = 1U;
 		break;
 	case ZX201_REG_DBA_CBAC:	/* the commit is done at once */
-		val = regs[reg] & ~(1U << 8);
+		val = (regs[reg] & ~(1U << 8)) | (1U << 16);
 		break;
 	case ZX201_REG_UPPPFDTS:
 		val = ploamu();
@@ -223,6 +243,9 @@ static ssize_t sim_send(int fd, const void *buf, size_t n, int flags)
 	for (int i = 0; i < 2; i++) {
 		if (sl[i].st != 5U || ntohs(f.gem_be) != sl[i].id)
 			continue;
+		if (is_short(&sl[i]))
+			break;
+		reboots += f.msg_type == OMCI_ACT_REBOOT && ntohs(f.me_class_be) == 256U;
 		if (sl[i].mute_me && ntohs(f.me_class_be) == sl[i].mute_me)
 			break;
 		rnd ^= rnd << 13;
@@ -509,6 +532,133 @@ static void test_due(void)
 	assert(!fttr_rereg_due(&o, 1000000));
 }
 
+/* A lone slave on a native 1.244G receiver (G7615V2) */
+static void start_native(uint8_t need_t3, bool need_seen, unsigned int bad)
+{
+	start(FTTR_LOID_LEGACY, 0);
+	sl[1].here = false;
+	zx201_onu_offline(&ctx, &ctx.onus[0]);
+	ctx.urx_2x = false;
+	ctx.urx_prof = FTTR_URX_AUTO;
+	ctx.relocks = 0;
+	ctx.tune_mono = 0;
+	sl[0].need_t3 = need_t3;
+	sl[0].need_seen = need_seen;
+	sl[0].bad = bad;
+	sl[0].regs = 0;
+	laser_restarts = 0;
+}
+
+static int64_t native_synced(int sec)
+{
+	const int64_t t0 = now_us;
+
+	while (now_us < t0 + sec * 1000000LL) {
+		run(1, false);
+		if (ctx.onus[0].state == ONU_STATE_OMCI_SYNCED)
+			return (now_us - t0) / 1000000;
+	}
+	return -1;
+}
+
+static void test_native(void)
+{
+	struct zx201_omci_frame f;
+	int64_t t;
+
+	/* Stock preamble works: nothing is touched */
+	start_native(0, false, 0);
+	assert(native_synced(60) >= 0);
+	run(600, false);
+	assert(ctx.onus[0].t3_ranged == FTTR_T3_NATIVE_RANGED && !ctx.t3_fallback);
+	assert(sl[0].regs == 1U && !laser_restarts);
+	assert(regs[ZX201_REG_RSSI_TRIG] == 0xc000112bU);
+	assert(ZX201_RSSI_TRIG_NATIVE(3) == 0xc003112bU);
+	printf("native: %u byte preamble kept\n", ctx.onus[0].t3_ranged);
+
+	/* Bursts missing with the stock one: the tuning at O5 finds the long one */
+	start_native(0x70U, false, 0);
+	t = native_synced(60);
+	assert(t >= 0 && ctx.onus[0].t3_ranged == FTTR_T3_NATIVE && !laser_restarts);
+	printf("native, bursts lost: in service after %lld s\n", (long long)t);
+
+	/* Counted but not decoded, no BIP errors: only the OMCI timeouts tell */
+	start_native(0x70U, true, 0);
+	t = native_synced(180);
+	assert(t >= 0 && ctx.t3_fallback && sl[0].t3 == FTTR_T3_NATIVE && !laser_restarts);
+	printf("native, no answers: in service after %lld s\n", (long long)t);
+
+	/* A length from the configuration stays, whatever happens */
+	start_native(0x70U, true, 0);
+	ctx.cfg.t3_ranged = 0x30U;
+	assert(native_synced(300) < 0);
+	assert(!ctx.t3_fallback && ctx.onus[0].t3_ranged != FTTR_T3_NATIVE);
+	assert(laser_restarts && laser_restarts <= FTTR_MAX_RELOCKS_BRINGUP + 5U);
+
+	/* Bad after this registration whatever the preamble: laser restart */
+	start_native(0, false, 1);
+	sl[0].quiet = true;
+	t = native_synced(400);
+	assert(t >= 0 && laser_restarts == 1U && sl[0].regs == 2U);
+	printf("native, bad registration: in service after %lld s\n", (long long)t);
+
+	/* One ME never answered: no reason to switch the laser off */
+	start_native(0, false, 0);
+	sl[0].mute_me = 45U;
+	assert(native_synced(1800) < 0);
+	assert(!laser_restarts && !ctx.t3_fallback && sl[0].regs == 1U);
+
+	/* Notifications, reboot, rogue test */
+	start_native(0, false, 0);
+	assert(zx201_olt_rogue_test(&ctx) == -ENOENT);
+	assert(native_synced(60) >= 0);
+	memset(&f, 0, sizeof(f));
+	f.tpid_be = htons(0x0701U);
+	f.dev_id = 0x0aU;
+	f.trailer_len_be = htonl(0x28U);
+	f.msg_type = OMCI_MSG_ALARM;
+	f.me_class_be = htons(256U);
+	f.content[0] = 0x01U;
+	rxq[rxn++] = f;
+	omci_olt_handle_rx(&ctx);
+	assert(ctx.onus[0].omci_alarms == 1U && ctx.onus[0].dying_gasp);
+	assert(ctx.onus[0].state == ONU_STATE_OMCI_SYNCED);
+	sd_idle_light = false;
+	assert(!zx201_olt_rogue_test(&ctx) && ctx.sd_verdict == FTTR_SD_CLEAN);
+	sd_idle_light = true;
+	assert(!zx201_olt_rogue_test(&ctx) && ctx.sd_verdict == FTTR_SD_SUSPECT);
+	assert(!regs[ZX201_REG_URX_SD_TEST] && ctx.onus[0].online);
+	reboots = 0;
+	assert(!zx201_olt_reboot_onu(&ctx, 0));
+	assert(reboots == 1U && sl[0].st == 3U);
+	assert(native_synced(60) >= 0 && !ctx.onus[0].dying_gasp);
+}
+
+/* hw DBA: PLO and sym_gpon_cfg by receiver, and back on a fallback */
+static void test_native_dba(bool native)
+{
+	unlink(ZX201_DBA_SAVE);
+	unlink(ZX201_DBA_GUARD);
+	start(FTTR_LOID_LEGACY, 0);
+	ctx.urx_2x = !native;
+	regs[ZX201_REG_CHIP_ID] = native ? 0xffffffffU : 0x00279201U;	/* as a G7615V2 reads */
+	regs[ZX201_REG_INNER_LINK] = 1U;
+	regs[0x38] = 0x12345678U;	/* read path probe */
+	regs[ZX201_REG_DBA_PLO_BYTE_G] = 0x11111111U;
+	regs[ZX201_REG_DBA_PLO_BYTE_G2] = 0x22222222U;
+	regs[ZX201_REG_DBA_SYM_GPON_CFG] = native ? 0U : 3U;
+	assert(!zx201_dba_start(&ctx, regs[ZX201_REG_CHIP_ID]) && ctx.dba_hw);
+	assert(regs[ZX201_REG_DBA_PLO_BYTE_G] == (native ? 0x7f017f00U : 0x11111111U));
+	assert(regs[ZX201_REG_DBA_PLO_BYTE_G2] == (native ? 0xcf01cf00U : 0x22222222U));
+	assert(regs[ZX201_REG_DBA_SYM_GPON_CFG] == (native ? 2U : 0U));
+	zx201_dba_fallback(&ctx, FTTR_DBA_R_MANUAL);
+	assert(!ctx.dba_hw && regs[ZX201_REG_DBA_PLO_BYTE_G] == 0x11111111U);
+	assert(regs[ZX201_REG_DBA_PLO_BYTE_G2] == 0x22222222U);
+	assert(regs[ZX201_REG_DBA_SYM_GPON_CFG] == (native ? 0U : 3U));
+	unlink(ZX201_DBA_SAVE);
+	unlink(ZX201_DBA_GUARD);
+}
+
 int main(void)
 {
 	test_due();
@@ -522,6 +672,9 @@ int main(void)
 	test_mute_me(3000);
 	test_loss_over();
 	test_auth_timeouts();
+	test_native();
+	test_native_dba(true);
+	test_native_dba(false);
 	printf("test_rereg: all passed\n");
 	return 0;
 }

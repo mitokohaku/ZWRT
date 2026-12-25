@@ -4,6 +4,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <time.h>
 
 #define FTTR_MAX_ONUS		16
@@ -44,10 +45,22 @@
 #define FTTR_T3_RANGED		0x11U
 #define FTTR_T3_PRERANGED_LEGACY	0x28U
 #define FTTR_T3_RANGED_LEGACY	0x20U
-/* The native 1.244G receiver (G7615V2) locks with a longer one, both before and
- * after ranging. With guard time and delimiter it still fits FTTR_BURST_GAP.
+/* The native 1.244G receiver (G7615V2) as its stock driver: long before ranging,
+ * shorter after it. 0x77 for both is what ZWRT used first and is known to work
+ * on hardware, so a slave that is never heard with the stock value gets it back
+ * (zx201_native_recover). uci t3_preranged / t3_ranged override both; up to
+ * FTTR_T3_MAX guard time and delimiter still fit FTTR_BURST_GAP.
  */
 #define FTTR_T3_NATIVE		0x77U
+#define FTTR_T3_NATIVE_RANGED	0x40U
+#define FTTR_T3_MIN		0x08U
+#define FTTR_T3_MAX		0x80U
+/* Upstream PLO length sets the native receiver's stock driver gives the DBA
+ * engine, and its sym_gpon_cfg (reg2ba_sym_mode_sel)
+ */
+#define FTTR_DBA_PLO_G_NATIVE	0x7f017f00U
+#define FTTR_DBA_PLO_G2_NATIVE	0xcf01cf00U
+#define FTTR_DBA_SYM_NATIVE	0x2U
 /*
  * Hardware SR-DBA (zte_fttr.global.dba_mode 'hw'): the DBA engine of the ZX201
  * builds every bandwidth map from the T-CONT table and the DBRu reports, as the
@@ -283,6 +296,8 @@ enum fttr_lease_state {
 #define ZX201_REG_URX_ALARMCFG		0x030222U /* alarmcfg: [10:8]=sd_th, [7:4]=sf_th, [3:0]=lof_th */
 #define ZX201_REG_URX_DEL_CFG0		0x030223U /* delcfg (mod=5 raw=0x1088c) */
 #define ZX201_REG_URX_DEL_CFG1		0x03020cU /* delcfg1: delerr1 */
+#define ZX201_REG_URX_SD_TEST		0x030289U /* BIT24=en (clears when done), [22:12]=Alloc-ID, [11:4]=wait, BIT0=pol */
+#define ZX201_REG_URX_SD_STATUS		0x03028aU /* BIT0: signal detect level the test sampled */
 #define ZX201_REG_URX_NBCDR		0x03028bU /* nbcdr: bcdr_wait */
 #define ZX201_REG_URX_WIN_CFG		0x030224U /* wincfg (mod=5 raw=0x10890) */
 #define ZX201_REG_URX_PONRST		0x030225U /* ponrst: BCDR reset timing/polarity, [23:16]=lead in bytes */
@@ -293,7 +308,9 @@ enum fttr_lease_state {
 #define ZX201_REG_UPPPFDT4		0x03022aU /* GPON GURX PLOAMu info1: [31:16]=exp_start,[15:0]=act_sstart */
 #define ZX201_REG_UPPPFDT5		0x03022bU /* GPON GURX PLOAMu info2: [4:0]=ind */
 #define ZX201_REG_UPPPFDTS		0x03022cU /* GPON GURX PLOAMu FIFO status/ack: BIT0=updts */
-#define ZX201_REG_RSSI_TRIG		0x03022dU /* pon_power (mod=5 raw=0x108b4) */
+/* pon_power: BIT31=en, BIT30=pol, [26:16]=ONU-ID, [15:8]=width, [7:0]=delay */
+#define ZX201_REG_RSSI_TRIG		0x03022dU
+#define ZX201_RSSI_TRIG_NATIVE(id)	(0xc000112bU | ((uint32_t)(id) << 16))
 #define ZX201_REG_URX_PLM_CRC_FIL_EN	0x03022fU /* plm_crc_fil_en: BIT0 drops CRC-error PLOAMu from FIFO */
 #define ZX201_REG_PLOAMU_ERR		0x030233U /* plm_crc_err_cnt */
 #define ZX201_REG_PLOAMU_OK		0x030234U /* plm_crc_ok_cnt */
@@ -503,6 +520,10 @@ struct fttr_onu {
 	bool drift_dowi;
 	bool drift_capped;
 	double distance_m;
+	uint16_t olt_rx_raw;	/* UX3326 RX monitor word after this ONU's trigger */
+	bool omci_heard;	/* answered over OMCI since it entered O5 */
+	bool dying_gasp;	/* reported since it entered O5 */
+	uint32_t omci_alarms;	/* alarm and AVC notifications received */
 	double olt_rx_dbm;	/* OLT burst RX power via 0x03022d + UX3326 */
 	double onu_rx_dbm;	/* ONU remote RX power via OMCI ME 263 */
 	double onu_tx_dbm;	/* ONU remote TX power via OMCI ME 263 */
@@ -664,6 +685,7 @@ struct ux3326_ctx {
 	uint32_t verify_errors;	/* UX3326S bytes that did not read back as written */
 	const char *cal_name;	/* file the calibration came from */
 	char cal_src[24];	/* "file", "ini" or the mtdblock it was found on */
+	uint16_t rx_raw;	/* UX3326 RX monitor word, scale not known */
 	double rx_power_dbm;	/* UX3326S DDM RX power (last triggered burst) */
 };
 
@@ -685,6 +707,8 @@ struct fttr_cfg {
 	uint8_t drift_limit;	/* stock drift_control_limit */
 	uint16_t drift_interval_ms;	/* stock drift_control_interval */
 	uint8_t urx_profile;	/* enum fttr_urx_profile */
+	uint8_t t3_preranged;	/* native receiver only, bytes; 0 = stock */
+	uint8_t t3_ranged;
 	uint8_t dba_mode;	/* enum fttr_dba_mode, read at start only */
 	/* hw DBA only. 0 = stock: assured 200000 B/s, max 1230 Mb/s */
 	uint32_t guaranteed_mbps;
@@ -722,7 +746,7 @@ enum fttr_drift_mode {
 	FTTR_DRIFT_OFF = 0,
 	FTTR_DRIFT_ON,		/* stock behaviour */
 	FTTR_DRIFT_MONITOR,	/* read and log, never move an EqD */
-	FTTR_DRIFT_AUTO,	/* on with the 2x receiver, off with a native one */
+	FTTR_DRIFT_AUTO,	/* on, as stock */
 };
 
 /* zte_fttr.global.dba_mode */
@@ -730,6 +754,14 @@ enum fttr_dba_mode {
 	FTTR_DBA_HW = 0,	/* stock: ZX201 hardware SR-DBA */
 	FTTR_DBA_STATIC,	/* CPU-written even split of every frame */
 	FTTR_DBA_AUTO,		/* default: hw with the 2x receiver, static with a native one */
+};
+
+/* ubus action rogue_test */
+enum fttr_sd_verdict {
+	FTTR_SD_NONE = 0,	/* not run */
+	FTTR_SD_UNAVAILABLE,	/* the test did not finish, or no slave to compare with */
+	FTTR_SD_CLEAN,		/* an idle slot differs from one a slave sends in */
+	FTTR_SD_SUSPECT,	/* both look the same */
 };
 
 /* Why hw DBA is not (or no longer) in effect */
@@ -799,6 +831,8 @@ struct fttr_ctx {
 	bool dba_active;
 	uint8_t dba_fail_streak;	/* static DBA: consecutive BWmap commit failures */
 	int64_t dba_recover_mono;	/* static DBA: last DBA-only recovery attempt */
+	bool t3_fallback;	/* native: ranged preamble back to FTTR_T3_NATIVE */
+	uint8_t sd_verdict;	/* enum fttr_sd_verdict, last rogue_test */
 	bool urx_2x;		/* 1.244G upstream received with 2x oversampling */
 	bool bip_watch_valid;
 	uint32_t bip_watch_prev;
@@ -838,6 +872,8 @@ struct fttr_ctx {
 	 */
 	uint32_t chip_id;	/* as read by zx201_olt_hw_init, for write checks */
 	bool dba_hw;
+	bool dba_plo_saved;	/* native: PLO registers from before the hw start */
+	uint32_t dba_plo[2];
 	uint8_t dba_reason;	/* enum fttr_dba_reason */
 	bool dba_test_block;	/* ubus dba_test_block: grants held off */
 	bool dba_dark;		/* the laser went off since the watchdog last ran */
@@ -890,6 +926,14 @@ static inline bool fttr_onu_service_open(const struct fttr_ctx *c,
 		c->cfg.loid_mode == FTTR_LOID_LEGACY);
 }
 
+static inline void fttr_onu_dying_gasp(struct fttr_onu *o, const char *via)
+{
+	if (!o->dying_gasp)
+		fprintf(stderr, "zte-fttrd: onu=%u SN=%s dying gasp (%s): it is losing power\n",
+			o->onu_id, o->sn, via);
+	o->dying_gasp = true;
+}
+
 /* loid_auth.c: no I/O, so it can be tested on its own */
 struct fttr_loid_opts {
 	const char *auth;	/* zte_fttr.global.loid_auth */
@@ -926,6 +970,7 @@ int ux3326_init(struct fttr_ctx *ctx);
 int ux3326_diag(void);
 void ux3326_poll_ddm_and_lut(struct fttr_ctx *ctx);
 double ux3326_sample_burst_rssi_dbm(struct fttr_ctx *ctx);
+bool ux3326_rx_coef(const struct ux3326_ctx *b, double c[4]);
 void ux3326_close(struct fttr_ctx *ctx);
 enum fttr_bob_chip ux3326_detect_chip(void);
 const char *ux3326_chip_name(uint8_t chip);
@@ -957,6 +1002,8 @@ int zx201_olt_onu_stats(struct fttr_ctx *ctx, unsigned int id,
 			struct zx201_onu_stats *stats);
 int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate);
 int zx201_olt_reboot_onu(struct fttr_ctx *ctx, uint8_t onu_id);
+int zx201_olt_rogue_test(struct fttr_ctx *ctx);
+uint8_t zx201_olt_t3(const struct fttr_ctx *ctx, bool ranged);
 void zx201_led_update(struct fttr_ctx *ctx);
 void zx201_olt_open_service(struct fttr_ctx *ctx, struct fttr_onu *o);
 void zx201_olt_auth_policy_changed(struct fttr_ctx *ctx);
@@ -973,17 +1020,18 @@ int64_t zx201_dba_confirm_left(const struct fttr_ctx *ctx, int64_t now);
 int zx201_dba_manual_static(struct fttr_ctx *ctx);
 int zx201_dba_test_block(struct fttr_ctx *ctx);
 
-/* Drift control in effect; it was never tried with a native 1.244G receiver */
+/* Drift control in effect: stock runs it on every GPON link */
 static inline uint8_t fttr_drift_mode(const struct fttr_ctx *ctx)
 {
 	if (ctx->cfg.drift_mode != FTTR_DRIFT_AUTO)
 		return ctx->cfg.drift_mode;
-	return ctx->urx_2x ? FTTR_DRIFT_ON : FTTR_DRIFT_OFF;
+	return FTTR_DRIFT_ON;
 }
 
 /* omci_olt.c */
 int omci_olt_open(struct fttr_ctx *ctx);
 void omci_olt_handle_rx(struct fttr_ctx *ctx);
+int omci_olt_reboot(struct fttr_ctx *ctx, struct fttr_onu *onu);
 int omci_olt_provision_onu(struct fttr_ctx *ctx, struct fttr_onu *onu);
 void omci_olt_auth_start(struct fttr_ctx *ctx, struct fttr_onu *onu);
 bool omci_olt_provision_tick(struct fttr_ctx *ctx);
