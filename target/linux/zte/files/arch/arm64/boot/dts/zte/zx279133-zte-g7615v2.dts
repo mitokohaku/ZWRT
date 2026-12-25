@@ -53,8 +53,8 @@
  *                with bob_ux3326.bin on I2C1 p0-8/p0-9 & reset ZX279201 GPIO 6)
  *                and VoIP POTS (tdm.ko / voip_codec.ko / dsp_dev.ko).
  *              * Front-panel LEDs: all 11 active-low GPIO LEDs probed on real
- *                hardware (power=gpio1.13, wps=gpio0.5, usb=gpio0.13,
- *                wlan=gpio1.6, phone=gpio1.10, los=gpio1.11, pon=gpio1.12,
+ *                hardware (power=gpio1.6, wps=gpio0.5, usb=gpio0.13,
+ *                wlan=gpio1.13, phone=gpio1.10, los=gpio1.11, pon=gpio1.12,
  *                lan1..4=gpio4.2..5; note some BOM batches swap the power/wlan
  *                silkscreen between gpio1.13 and gpio1.6). Because p2-0 =
  *                gpio1.13 drives a front-panel LED on all batches, &mdio1
@@ -94,7 +94,7 @@
 		led_power: led-power {
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_POWER;
-			gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
+			gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;
 			default-state = "on";
 		};
 
@@ -115,7 +115,7 @@
 		led-wlan {
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_WLAN;
-			gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;
+			gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
 			linux,default-trigger = "phy0tpt";
 			default-state = "off";
 		};
