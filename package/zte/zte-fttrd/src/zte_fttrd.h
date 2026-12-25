@@ -45,14 +45,16 @@
 #define FTTR_T3_RANGED		0x11U
 #define FTTR_T3_PRERANGED_LEGACY	0x28U
 #define FTTR_T3_RANGED_LEGACY	0x20U
-/* The native 1.244G receiver (G7615V2) as its stock driver: long before ranging,
- * shorter after it. 0x77 for both is what ZWRT used first and is known to work
- * on hardware, so a slave that is never heard with the stock value gets it back
- * (zx201_native_recover). uci t3_preranged / t3_ranged override both; up to
- * FTTR_T3_MAX guard time and delimiter still fit FTTR_BURST_GAP.
+/* The native 1.244G receiver (G7615V2) as its stock driver, which sends the same
+ * pair to 1.244G slaves (Upstream_Overhead to 0xff; 0x40 is for 2.488G ones).
+ * 0x77 for both is what ZWRT used first: a slave that is still not heard after
+ * FTTR_NATIVE_LONG_T3_AFTER new registrations gets it (zx201_native_recover).
+ * uci t3_preranged / t3_ranged override both; up to FTTR_T3_MAX guard time and
+ * delimiter still fit FTTR_BURST_GAP.
  */
 #define FTTR_T3_NATIVE		0x77U
-#define FTTR_T3_NATIVE_RANGED	0x40U
+#define FTTR_T3_NATIVE_RANGED	0x11U
+#define FTTR_NATIVE_LONG_T3_AFTER	2U
 #define FTTR_T3_MIN		0x08U
 #define FTTR_T3_MAX		0x80U
 /* Upstream PLO length sets the native receiver's stock driver gives the DBA
@@ -734,9 +736,9 @@ struct fttr_cfg {
 	bool onu_optical_fix;	/* correct ANI-G levels of vendors known to send dBuW (default on) */
 };
 
-/* Setup of the 2x receiver, see zx201_urx_apply_rate() */
+/* Receiver setup, see zx201_urx_apply_rate() and zx201_urx_apply_native() */
 enum fttr_urx_profile {
-	FTTR_URX_AUTO = 0,	/* in cfg: stock; in effect: not a 2x receiver */
+	FTTR_URX_AUTO = 0,	/* in cfg only: stock */
 	FTTR_URX_LEGACY,
 	FTTR_URX_STOCK,
 };
@@ -832,6 +834,7 @@ struct fttr_ctx {
 	uint8_t dba_fail_streak;	/* static DBA: consecutive BWmap commit failures */
 	int64_t dba_recover_mono;	/* static DBA: last DBA-only recovery attempt */
 	bool t3_fallback;	/* native: ranged preamble back to FTTR_T3_NATIVE */
+	uint8_t native_unheard;	/* native: slaves dropped that were never heard in O5 */
 	uint8_t sd_verdict;	/* enum fttr_sd_verdict, last rogue_test */
 	bool urx_2x;		/* 1.244G upstream received with 2x oversampling */
 	bool bip_watch_valid;

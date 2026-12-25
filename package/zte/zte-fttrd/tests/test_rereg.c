@@ -65,6 +65,7 @@ static uint32_t frames_us, sop, bip, rnd, laser_restarts;
 static struct zx201_omci_frame rxq[64];
 static unsigned int rxn;
 static unsigned int reboots;	/* OMCI reboot requests */
+static bool bip_all;	/* a BIP error in every burst of a bad slave, not every third */
 static bool sd_idle_light;	/* signal detect also in the slots of nobody */
 
 static bool is_short(const struct slave *s)
@@ -97,7 +98,7 @@ static int sim_usleep(unsigned int us)
 				continue;
 			sop++;
 			if (((is_bad(&sl[i]) && !sl[i].quiet) || sl[i].noisy) &&
-			    sop % 3U == 0U)
+			    (bip_all || sop % 3U == 0U))
 				bip++;
 		}
 	}
@@ -539,7 +540,7 @@ static void start_native(uint8_t need_t3, bool need_seen, unsigned int bad)
 	sl[1].here = false;
 	zx201_onu_offline(&ctx, &ctx.onus[0]);
 	ctx.urx_2x = false;
-	ctx.urx_prof = FTTR_URX_AUTO;
+	ctx.urx_prof = FTTR_URX_STOCK;
 	ctx.relocks = 0;
 	ctx.tune_mono = 0;
 	sl[0].need_t3 = need_t3;
@@ -576,16 +577,18 @@ static void test_native(void)
 	assert(ZX201_RSSI_TRIG_NATIVE(3) == 0xc003112bU);
 	printf("native: %u byte preamble kept\n", ctx.onus[0].t3_ranged);
 
-	/* Bursts missing with the stock one: the tuning at O5 finds the long one */
+	/* Bursts missing with the stock one: new registrations first, then the long one */
 	start_native(0x70U, false, 0);
-	t = native_synced(60);
-	assert(t >= 0 && ctx.onus[0].t3_ranged == FTTR_T3_NATIVE && !laser_restarts);
+	t = native_synced(400);
+	assert(t >= 0 && ctx.onus[0].t3_ranged == FTTR_T3_NATIVE);
+	assert(ctx.t3_fallback && laser_restarts <= FTTR_NATIVE_LONG_T3_AFTER);
 	printf("native, bursts lost: in service after %lld s\n", (long long)t);
 
 	/* Counted but not decoded, no BIP errors: only the OMCI timeouts tell */
 	start_native(0x70U, true, 0);
-	t = native_synced(180);
-	assert(t >= 0 && ctx.t3_fallback && sl[0].t3 == FTTR_T3_NATIVE && !laser_restarts);
+	t = native_synced(400);
+	assert(t >= 0 && ctx.t3_fallback && sl[0].t3 == FTTR_T3_NATIVE);
+	assert(laser_restarts <= FTTR_NATIVE_LONG_T3_AFTER);
 	printf("native, no answers: in service after %lld s\n", (long long)t);
 
 	/* A length from the configuration stays, whatever happens */
@@ -601,6 +604,17 @@ static void test_native(void)
 	t = native_synced(400);
 	assert(t >= 0 && laser_restarts == 1U && sl[0].regs == 2U);
 	printf("native, bad registration: in service after %lld s\n", (long long)t);
+
+	/* The same with an error in most frames: seen before the OMCI timeouts
+	 * tell, and the preamble stays
+	 */
+	start_native(0, false, 1);
+	bip_all = true;
+	t = native_synced(400);
+	bip_all = false;
+	assert(t >= 0 && t < 30 && laser_restarts == 1U && sl[0].regs == 2U);
+	assert(!ctx.t3_fallback && ctx.onus[0].t3_ranged == FTTR_T3_NATIVE_RANGED);
+	printf("native, bad registration with BIP errors: in service after %lld s\n", (long long)t);
 
 	/* One ME never answered: no reason to switch the laser off */
 	start_native(0, false, 0);
@@ -632,6 +646,29 @@ static void test_native(void)
 	assert(!zx201_olt_reboot_onu(&ctx, 0));
 	assert(reboots == 1U && sl[0].st == 3U);
 	assert(native_synced(60) >= 0 && !ctx.onus[0].dying_gasp);
+}
+
+/* Receiver registers of the native setups, and back from stock to legacy */
+static void test_native_regs(void)
+{
+	uint8_t uo[10];
+
+	start_native(0, false, 0);
+	regs[ZX201_REG_CHIP_ID] = 0xffffffffU;
+	regs[ZX201_REG_INNER_LINK] = 1U;
+	regs[0x38] = 0x12345678U;
+	assert(!zx201_urx_apply_rate(&ctx, 0xffffffffU, 0));
+	assert(regs[ZX201_REG_URX_PONRST] == 0x962ca337U);
+	assert(regs[ZX201_REG_URX_RXCFG] == 0x10cU);
+	assert((regs[ZX201_REG_GREG_XGPON_SEL] & 0xd00U) == 0xd00U);
+	assert(regs[ZX201_REG_URX_NBCDR] == 0x10400U && regs[ZX201_REG_URX_PLM_CRC_FIL_EN] == 1U);
+	zx201_upstream_overhead(&ctx, uo);
+	assert(uo[7] == 0x20U && zx201_olt_t3(&ctx, false) == 0x77U && zx201_olt_t3(&ctx, true) == 0x11U);
+	ctx.urx_prof = FTTR_URX_LEGACY;
+	assert(!zx201_urx_apply_rate(&ctx, 0xffffffffU, 0));
+	assert(regs[ZX201_REG_URX_PONRST] == 0x142ca637U);
+	assert((regs[ZX201_REG_GREG_XGPON_SEL] & 0xd00U) == 0xc00U);
+	assert(regs[ZX201_REG_URX_NBCDR] == 0x10404U && !regs[ZX201_REG_URX_PLM_CRC_FIL_EN]);
 }
 
 /* hw DBA: PLO and sym_gpon_cfg by receiver, and back on a fallback */
@@ -673,6 +710,7 @@ int main(void)
 	test_loss_over();
 	test_auth_timeouts();
 	test_native();
+	test_native_regs();
 	test_native_dba(true);
 	test_native_dba(false);
 	printf("test_rereg: all passed\n");

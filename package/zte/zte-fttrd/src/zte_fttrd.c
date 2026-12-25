@@ -621,7 +621,8 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 			   fttr_drift_mode(&g_ctx) == FTTR_DRIFT_ON ? "on" :
 			   fttr_drift_mode(&g_ctx) == FTTR_DRIFT_MONITOR ? "monitor" : "off");
 	blobmsg_add_string(&b, "urx_profile", !g_ctx.hw_ready ? "none" :
-			   !g_ctx.urx_2x ? "native" :
+			   !g_ctx.urx_2x ? (g_ctx.urx_prof == FTTR_URX_STOCK ?
+					    "native-stock" : "native-legacy") :
 			   g_ctx.urx_prof == FTTR_URX_STOCK ? "stock" : "legacy");
 	if (g_ctx.hw_ready) {
 		blobmsg_add_u32(&b, "t3_preranged", zx201_olt_t3(&g_ctx, false));
